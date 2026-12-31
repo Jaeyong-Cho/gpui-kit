@@ -81,6 +81,27 @@ pub(crate) fn install_text_view_defaults(theme: &crate::Theme, cx: &mut gpui::Ap
     defaults.install(cx);
 }
 
+/// A block that nothing is highlighted in -- it names no language, or one the
+/// highlighter does not know -- is literal text, and takes the theme's color
+/// for that when it has one.
+#[cfg(any(feature = "tree-sitter", feature = "syntect"))]
+fn literal_unless_highlighted(
+    styles: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)>,
+    len: usize,
+    theme: &crate::highlighter::HighlightTheme,
+) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
+    if styles
+        .iter()
+        .any(|(_, style)| *style != gpui::HighlightStyle::default())
+    {
+        return styles;
+    }
+    match theme.style("text.literal") {
+        Some(literal) => vec![(0..len, literal)],
+        None => styles,
+    }
+}
+
 #[cfg(feature = "tree-sitter")]
 pub(crate) fn component_code_block_highlighter(
     highlight_theme: std::sync::Arc<crate::highlighter::HighlightTheme>,
@@ -94,11 +115,11 @@ pub(crate) fn component_code_block_highlighter(
                 RefCell::new(HashMap::new());
         }
 
-        let Some(lang) = block.lang() else {
-            return Vec::new();
-        };
         let code = block.code();
-        HIGHLIGHTERS.with(|cache| {
+        let Some(lang) = block.lang() else {
+            return literal_unless_highlighted(Vec::new(), code.len(), &highlight_theme);
+        };
+        let styles = HIGHLIGHTERS.with(|cache| {
             let mut cache = cache.borrow_mut();
             let highlighter = cache
                 .entry(lang.clone())
@@ -122,7 +143,8 @@ pub(crate) fn component_code_block_highlighter(
             };
             highlighter.update_input(Some(edit), &code_rope, None);
             highlighter.styles(&(0..code.len()), highlight_theme.as_ref())
-        })
+        });
+        literal_unless_highlighted(styles, code.len(), &highlight_theme)
     }
 }
 
@@ -135,13 +157,17 @@ pub(crate) fn component_code_block_highlighter(
 + Send
 + Sync
 + 'static {
-    move |block| match block.lang() {
-        Some(lang) => crate::highlighter::highlight_code(
-            lang.as_ref(),
-            block.code().as_ref(),
-            highlight_theme.as_ref(),
-        ),
-        None => Vec::new(),
+    move |block| {
+        let code = block.code();
+        let styles = match block.lang() {
+            Some(lang) => crate::highlighter::highlight_code(
+                lang.as_ref(),
+                code.as_ref(),
+                highlight_theme.as_ref(),
+            ),
+            None => Vec::new(),
+        };
+        literal_unless_highlighted(styles, code.len(), &highlight_theme)
     }
 }
 
@@ -227,6 +253,22 @@ mod tests {
 
     use crate::Theme;
 
+    #[cfg(any(feature = "tree-sitter", feature = "syntect"))]
+    #[test]
+    fn a_code_block_without_highlighting_is_literal_text() {
+        use gpui_base::text::CodeBlock;
+
+        use crate::highlighter::HighlightTheme;
+
+        let theme = HighlightTheme::default_light();
+        let literal = theme.style("text.literal").unwrap();
+        let highlighter = super::component_code_block_highlighter(theme);
+        for lang in [None, Some("text"), Some("no-such-language")] {
+            let block = CodeBlock::from_code("a b\n", lang);
+            assert_eq!(highlighter(&block), [(0..4, literal)], "{lang:?}");
+        }
+    }
+
     /// The component highlighter is the only place that still knows about
     /// `LanguageRegistry` and `HighlightTheme`, so these two cases follow it
     /// here from the code block it used to live in.
@@ -254,7 +296,6 @@ mod tests {
             Some(code.len()),
             "the runs cover the whole block"
         );
-        assert!(highlighter(&CodeBlock::from_code(code, Some("no-such-language"))).is_empty());
     }
 
     #[cfg(feature = "tree-sitter")]
@@ -301,13 +342,18 @@ mod tests {
             // The first call caches a plain-text highlighter for the unknown
             // language; the cache must not outlive the registration.
             let block = CodeBlock::from_code(code.clone(), Some(lang.clone()));
-            assert_eq!(color_at(&highlighter(&block), number.clone()), None);
+            let literal = HighlightTheme::default_light().style("text.literal");
+            assert_eq!(
+                color_at(&highlighter(&block), number.clone()),
+                literal.and_then(|style| style.color)
+            );
 
             register_json(&lang);
 
             let block = CodeBlock::from_code(code, Some(lang));
-            assert!(
-                color_at(&highlighter(&block), number).is_some(),
+            assert_ne!(
+                color_at(&highlighter(&block), number),
+                literal.and_then(|style| style.color),
                 "a newly registered language must reach the cached highlighter"
             );
         }
