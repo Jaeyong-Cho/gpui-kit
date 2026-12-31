@@ -519,4 +519,31 @@ mod tests {
             StyleRefinement::default().text_size(px(20.))
         );
     }
+
+    #[test]
+    fn caller_heading_style_refines_the_resolved_one_by_level() {
+        let theme = Theme::default();
+        let mut legacy = super::TextViewStyle::default();
+        legacy.heading_font_size = Some(Arc::new(|_, base| base));
+        let resolved = super::compat::resolve_component_style(&theme, legacy);
+
+        let style = super::compat::refine_headings(
+            resolved,
+            Arc::new(|level| match level {
+                1 => StyleRefinement::default().text_color(gpui::red()),
+                _ => StyleRefinement::default(),
+            }),
+        );
+
+        assert_eq!(
+            style.heading(1),
+            StyleRefinement::default()
+                .text_size(px(14.))
+                .text_color(gpui::red())
+        );
+        assert_eq!(
+            style.heading(2),
+            StyleRefinement::default().text_size(px(14.))
+        );
+    }
 }

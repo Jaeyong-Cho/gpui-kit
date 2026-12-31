@@ -4,7 +4,7 @@ use gpui::{
     SharedString, StyleRefinement, Styled, Window,
 };
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use super::{
     MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, SelectionFormat,
@@ -30,6 +30,9 @@ use gpui_base::{Easing, text::CodeBlock};
 const STREAM_FADE: Duration = Duration::from_millis(280);
 const STREAM_FADE_STAGGER: Duration = Duration::from_millis(10);
 
+/// Refines a heading's style by its level (1-6).
+type HeadingStyle = Arc<dyn Fn(u8) -> StyleRefinement + Send + Sync + 'static>;
+
 /// The component-level rich text element.
 ///
 /// The rendering, parsing and selection all live in [`gpui_base::TextView`];
@@ -43,6 +46,7 @@ pub struct TextView {
     // render can then link without the rich view's element implementation.
     erase_element: fn(TextView) -> AnyElement,
     text_style: Option<TextViewStyle>,
+    heading_style: Option<HeadingStyle>,
     motion: Option<TextViewMotion>,
     /// `None` leaves the state's own policy alone; `Some(false)` turns a
     /// fade off that an earlier frame turned on.
@@ -74,6 +78,7 @@ impl TextView {
             inner,
             erase_element: Self::into_any_element,
             text_style: None,
+            heading_style: None,
             motion: None,
             stream_fade: None,
         }
@@ -93,6 +98,18 @@ impl TextView {
     /// Sets the style, folded onto the one derived from the active theme.
     pub fn style(mut self, style: TextViewStyle) -> Self {
         self.text_style = Some(style);
+        self
+    }
+    /// Refines headings by level (1-6), for example to color them, over the
+    /// resolved theme or explicit style. Unspecified properties are inherited.
+    ///
+    /// As with [`Self::style`], the view then no longer follows the text color
+    /// of its container.
+    pub fn heading_style<F>(mut self, style: F) -> Self
+    where
+        F: Fn(u8) -> StyleRefinement + Send + Sync + 'static,
+    {
+        self.heading_style = Some(Arc::new(style));
         self
     }
     /// Sets whether the text can be selected with the mouse.
@@ -298,7 +315,11 @@ impl Element for TextView {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut inner = self.inner.clone();
-        if let Some(style) = self.text_style.clone() {
+        let style = self
+            .text_style
+            .clone()
+            .or_else(|| self.heading_style.as_ref().map(|_| Default::default()));
+        if let Some(style) = style {
             // `request_layout` runs every frame, so this asks whether the
             // caller ever replaced the theme -- a pointer comparison against
             // the shared default -- rather than comparing two whole themes
@@ -312,10 +333,11 @@ impl Element for TextView {
                     &style.highlight_theme,
                 ));
             }
-            inner = inner.style(resolve_component_style(
-                crate::ActiveTheme::theme(cx),
-                style,
-            ));
+            let mut resolved = resolve_component_style(crate::ActiveTheme::theme(cx), style);
+            if let Some(heading_style) = self.heading_style.clone() {
+                resolved = refine_headings(resolved, heading_style);
+            }
+            inner = inner.style(resolved);
         }
         let motion = self.motion.clone().or_else(|| {
             self.stream_fade.map(|fade| {
@@ -425,6 +447,19 @@ pub(super) fn resolve_component_style(
         .with_inline_code(inline_code)
         .with_dark(is_dark);
     style
+}
+
+/// Lays a caller's heading refinement over the resolved one, level by level.
+pub(super) fn refine_headings(
+    style: gpui_base::TextViewStyle,
+    heading_style: HeadingStyle,
+) -> gpui_base::TextViewStyle {
+    let resolved = style.clone();
+    style.with_heading(move |level| {
+        let mut heading = resolved.heading(level);
+        heading.refine(&heading_style(level));
+        heading
+    })
 }
 
 fn refine_highlight_style(style: &mut HighlightStyle, refinement: HighlightStyle) {
